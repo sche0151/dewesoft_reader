@@ -6,6 +6,11 @@ from DWDataReaderHeader import (
     load_library, READER_HANDLE, DWFileInfo, DWChannel,
     decode_bytes, check_error,
 )
+from DWDataReaderHeader import (
+    load_library, READER_HANDLE, DWFileInfo, DWMeasurementInfo, DWChannel,
+    decode_bytes, check_error,
+)
+
 
 FOLDER = Path(r"C:/Users/shang/Desktop/Ausnet - P02616733 - 252108466/Dewesoft")
 lib = load_library()
@@ -23,6 +28,8 @@ try:
         info = DWFileInfo()
         call(lib.DWIOpenDataFile, str(path).encode(), ct.byref(info))
         try:
+            measurement = DWMeasurementInfo()
+            call(lib.DWIGetMeasurementInfo, ct.byref(measurement))
             count = ct.c_int()
             call(lib.DWIGetChannelListCount, ct.byref(count))
             channels = (DWChannel * count.value)()
@@ -54,7 +61,10 @@ try:
             if frames:
                 output = path.with_suffix(".csv")
                 data = pd.concat(frames, axis=1).sort_index()
-                start = pd.to_datetime(info.start_store_time, unit="D", origin="1899-12-30", utc=True)
+                start = pd.to_datetime(
+                    measurement.start_measure_time,
+                    unit="D", origin="1899-12-30", utc=True,
+                )
                 data.index = start + pd.to_timedelta(data.index, unit="s")
                 data.index = data.index.tz_convert("Australia/Sydney")
                 data.to_csv(output, index_label="Time (Australia/Sydney)")

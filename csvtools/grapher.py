@@ -16,6 +16,7 @@ sydney = ZoneInfo("Australia/Sydney")
 ROOT = "C:/Users/shang/Desktop/Ausnet - P02616733 - 252108466/Dewesoft"
 
 MAXVAL_THRESHOLD = 1
+ONSET_RATE_KA_PER_MS = 3.0
 
 for csv_path in sorted(Path(ROOT).glob("**.csv")):
 
@@ -56,7 +57,13 @@ for csv_path in sorted(Path(ROOT).glob("**.csv")):
         current_col = f"{shunt_switch} Shunt {phase} [kA]"
         voltage_col = f"T.X. {phase} [V]"
 
-        maxval = df[f"{shunt_switch} Shunt {phase} [kA]"].max()
+        maxval = df[f"{shunt_switch} Shunt {phase} [kA]"].max() # This actually isn't used atm
+
+        current = df[current_col].dropna()
+        times = x.loc[current.index]
+        dt_ms = times.diff().dt.total_seconds() * 1000
+        slope = current.diff().abs().div(dt_ms.where(dt_ms > 0))
+        crossings = times.loc[slope.gt(ONSET_RATE_KA_PER_MS)]
 
         ax_current = fig.add_subplot(2, ncols, col)
         ax_current.plot(x, df[current_col], linewidth=0.8)
@@ -66,11 +73,20 @@ for csv_path in sorted(Path(ROOT).glob("**.csv")):
         ax_voltage.plot(x, df[voltage_col], linewidth=0.8)
         ax_voltage.set(title=voltage_col, ylabel="Voltage (V)")
         ax_voltage.xaxis.set_major_formatter(FuncFormatter(format_tick))
-        ax_voltage.set_xlabel("Sydney time (MM:SS.mmm)")
+        ax_voltage.set_xlabel("Recorded time (MM:SS.mmm)")
 
         for ax in (ax_current, ax_voltage):
             ax.set_axisbelow(True)
             ax.grid(True, linewidth=0.5, linestyle="--", alpha=0.4)
+            if not crossings.empty:
+                event_time = crossings.iloc[0]
+                ax.axvline(event_time, color="red", linestyle="--", linewidth=1)
+                ax.annotate(
+                    f"Event start {event_time.strftime('%M:%S.%f')[:-3]}",
+                    xy=(event_time, 0.95), xycoords=("data", "axes fraction"),
+                    xytext=(-5, 0), textcoords="offset points",
+                    color="red", va="top", ha="right",
+                )
 
     # plt.tight_layout()
     output_path = csv_path.with_suffix(".png")
