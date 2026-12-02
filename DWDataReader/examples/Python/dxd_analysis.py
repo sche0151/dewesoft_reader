@@ -250,4 +250,3 @@ def calculate_voltage_rms(
         return float(np.sqrt(np.sum(np.square(values) * widths) / np.sum(widths)))
     return float(np.sqrt(np.mean(np.square(values))))
 
-
