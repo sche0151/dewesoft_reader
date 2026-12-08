@@ -98,16 +98,64 @@ not verified reference measurements, and are left unchanged.
 
 ## Structure
 
-- `dxd_analysis.py`: pure NumPy detection and metric functions.
-- `dxd_settings.py`: validated, atomically saved user preferences.
-- `process_dxd_folder.py`: reader bindings, channel selection and batch CSV CLI.
-  `analyse_open_file` also returns `PhaseAnalysis` objects containing original
-  SI waveforms and event indices for a future GUI review screen. The current
-  native-reader integration is sequential; do not share its global library
-  state or reader handles across concurrent GUI workers.
+The backend has three explicit operations: **load a recording**, **analyse loaded
+samples**, and **export results**. Loading takes no measurement settings.
+Reanalysis takes no file handles and makes no native-library calls.
+
+| Module | Responsibility |
+| --- | --- |
+| `dxd_recording.py` | Plain recording, channel and signal data types. Signals own read-only SI arrays and aligned relative timestamps. |
+| `dxd_reader.py` | `DxdReader` owns native resources. `load_recording(path)` returns data after closing the file and reader. |
+| `dxd_processing.py` | `analyse_recording(recording, settings)` returns typed per-phase results, including selected channels, event indices, metrics and statuses. |
+| `dxd_analysis.py` | Existing detection and numerical metric functions, unchanged by the loading/analysis refactor. |
+| `dxd_export.py` | Converts typed results into the existing CSV column order, units and blank-value conventions. |
+| `dxd_settings.py` | Validates and persists user preferences. |
+| `process_dxd_folder.py` | Thin CLI: settings, folder discovery, load/analyse/export and batch error reporting. |
 
 These files are under `DWDataReader/examples/Python/` alongside the vendor
-reader module and native libraries.
+reader module and native libraries. From that import path, a review screen can
+load once and reanalyse with different settings:
+
+```python
+from dataclasses import replace
+from dxd_reader import load_recording
+from dxd_processing import analyse_recording
+
+recording = load_recording(path)
+results = analyse_recording(recording, settings)
+updated = analyse_recording(recording, replace(settings, ct_min_peak_a=threshold_a))
+```
+
+`path`, `settings` and `threshold_a` above are inputs supplied by the caller.
+Both analyses use the same arrays. Results are independent, and analysis does
+not modify the loaded recording. `PhaseAnalysis.metrics` contains SI numbers
+or is `None` when no measurements are available; `statuses` is a list, not a
+CSV-formatted string. `to_csv_row(result)` performs presentation formatting.
+
+A loaded recording retains the selected **CT, shunt and voltage candidates**
+for each phase, including their metadata and any read errors. Both current
+sources are retained so changing the CT threshold never requires rereading the
+file. It does not eagerly load unrelated channels. Name matching, duplicate
+selection rules and the common time-origin calculation remain unchanged.
+
+For a batch, `with DxdReader() as reader:` reuses one native reader across
+`reader.load_recording(path)` calls. Each file closes before its loaded data is
+returned. The recording remains valid after the reader context exits. A reader
+is sequential and should not be shared across threads. There is no module-level
+native-library state in the new loading/analysis interface.
+
+The CLI options and CSV format remain compatible. The former internal
+`process_file(reader, path, settings)` and `analyse_open_file(...)` functions
+are replaced by these explicit interfaces; callers importing the old helpers
+should migrate. The independent quick-export and CSV graphing utilities are
+unchanged.
+
+The refactor was compared against its parent implementation on all four
+provided recordings with three settings configurations: 200 A / 3 ms,
+200 A / 2 ms, and a high CT threshold forcing shunt fallback. All 36 exported
+phase rows matched exactly. This confirms refactoring equivalence for those
+cases; it is not independent validation of detection accuracy. The previously
+identified detection edge cases are intentionally deferred.
 
 ## Verification
 
