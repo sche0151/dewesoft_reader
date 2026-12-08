@@ -1,8 +1,67 @@
 # Dewesoft Reader
 
-Batch analysis of Dewesoft DXD recordings. The processing backend is being
-prepared for a Windows desktop application; a GUI and packaged executable are
-not included in this change.
+Batch analysis and a PySide6 desktop review screen for Dewesoft DXD recordings.
+The GUI runs from Python; a packaged Windows executable is a later milestone.
+
+## Single-file desktop review
+
+Use 64-bit Python 3.10 or later. From the repository root:
+
+```powershell
+python -m pip install -r requirements-gui.txt
+python DWDataReader/examples/Python/review_app.py
+```
+
+An optional DXD path opens a recording on startup. `--settings PATH` selects an
+alternative settings file; otherwise the GUI shares the CLI settings file.
+The GUI uses saved settings, or the current backend defaults (including a 10 A
+CT threshold) when no settings file exists. Review and save these values for
+your test circuit before relying on results.
+
+1. Open a DXD recording. Loading and automatic analysis run in a background
+   thread. The reader closes before the loaded recording reaches the screen.
+2. Select Red, White or Blue to view aligned current and voltage plots. Pan
+   and zoom with the plot controls; **Fit plots** restores the full view.
+3. Drag the shaded current region or enter start/end times in milliseconds,
+   then click **Use selected window**. Boundaries snap to sample edges; the end
+   is exclusive. Each phase retains its own override. **Restore automatic**
+   discards that phase's override.
+4. Review duration, peak current, current RMS, I²t and pre-event voltage RMS in
+   the three-phase table. Voltage RMS is recomputed from the beginning of the
+   voltage signal to the selected event start. Its interval is shaded green.
+5. Edit measurement settings and choose **Save & apply settings** to validate,
+   save and reanalyse the samples already in memory. This resets all manual
+   windows, since changed settings can select a different current source.
+6. Export all three phases to CSV. Pending settings or window edits must first
+   be applied or reverted. Manual measurements carry `MANUAL_EVENT_WINDOW`
+   in the Status column and use the existing CSV schema.
+
+Manual windows bypass automatic duration filtering, allowing review of an event
+rejected by the detector. Automatic detection behaviour is unchanged. Existing
+warnings and source-selection reasons remain visible. Opening another recording
+or closing prompts before discarding pending edits or unexported manual results.
+Manual windows are retained only in the current session; the CSV saves their
+measurements but cannot restore an editable review session.
+
+### GUI code organisation
+
+- `dxd_review.py`: GUI-independent review state and manual-window measurements.
+- `review_settings.py`: editable settings form; backend validation remains shared.
+- `review_plots.py`: linked waveforms and event-region interaction.
+- `review_app.py`: window composition, background jobs, edit state and export.
+
+Loading, automatic analysis and CSV output remain in their existing modules.
+Only one background job runs at a time. Closing during a job waits for completion
+so the native reader is not destroyed midway through a read.
+
+### Validation and remaining platform work
+
+Run `python -m unittest discover -s tests -v`. GUI tests run when GUI dependencies
+are installed and use Qt's offscreen platform. Set `DXD_TEST_DATA_DIR` to the
+sample folder to include native-reader and GUI-load checks. Current validation
+was performed on Linux with PySide6 6.12.1 and PyQtGraph 0.14.0, including the
+provided recordings. Windows display scaling, DLL loading and executable
+packaging still need validation on Windows.
 
 ## Run on Windows
 
@@ -32,7 +91,7 @@ contain only the CT threshold retain the previous 3 ms minimum.
 
 The duration must be finite and non-negative. A value of `0` disables only the
 minimum-duration filter; the detector's other signal and hold-time criteria
-still apply. The value is available through `ProcessingSettings` for the future
+still apply. The value is available through `ProcessingSettings` in the
 GUI settings panel, and each CSV row records `Minimum Event Duration (ms)`.
 
 All event-detection controls below are saved in the same settings file and
@@ -59,7 +118,7 @@ the extra hold requirement but still requires at least one qualifying sample.
 The RMS window and hold times are rounded to the nearest sample (at least one);
 minimum event duration rounds up. Every CSV row records all detector settings,
 including rows flagged for review. These preferences are available to the
-future GUI through `ProcessingSettings.detection_config()`.
+GUI through `ProcessingSettings.detection_config()`.
 
 ## Measurement rules
 
