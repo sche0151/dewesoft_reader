@@ -1,5 +1,4 @@
 """Analytical checks, selection rules and optional native-reader integration."""
-import ctypes
 from dataclasses import replace
 import io
 import os
@@ -16,6 +15,10 @@ sys.path.insert(0, str(PYTHON_DIR))
 import dxd_analysis as analysis
 from dxd_settings import ProcessingSettings, load_settings, save_settings
 import process_dxd_folder as processor
+import dxd_processing as processing
+from dxd_reader import DxdReader, load_recording, unit_factor_to_si
+from dxd_recording import ChannelInfo, LoadedChannel, LoadedRecording, PhaseChannels, Signal, PHASES
+from dxd_export import DETECTION_COLUMNS, to_csv_row
 
 FS = 20_000.0
 
@@ -116,46 +119,46 @@ class AnalysisTests(unittest.TestCase):
         self.assertAlmostEqual(analysis.calculate_voltage_rms(voltage, times, 0.005, FS, True), np.sqrt(7.4))
 
 
-class SelectionTests(unittest.TestCase):
-    def select(self, ct_values, threshold=200.0, shunt=True):
-        signals = {"ct": (np.array(ct_values, dtype=float), None, False),
-                   "shunt": (np.array([1000.0]), None, False)}
-        read = Mock(side_effect=lambda channel: signals[channel])
-        selected = processor.select_current_channel("ct" if ct_values is not None else None,
-                                                    "shunt" if shunt else None, read, threshold)
-        return selected, read
+def channel(name, values, index=0, times=None, unit="A"):
+    values = np.array(values, dtype=float)
+    if times is None:
+        times = np.arange(values.size) / FS
+    return LoadedChannel(ChannelInfo(index, name, unit), Signal(values, times))
 
+
+class SelectionTests(unittest.TestCase):
     def test_absolute_peak_equality_prefers_ct(self):
-        selected, read = self.select([-200, 0, 100])
-        self.assertEqual(selected[1], "C.T.")
-        self.assertEqual(selected[3], "CT_MEETS_THRESHOLD")
-        read.assert_called_once_with("ct")
+        ct = channel("C.T. Red", [-200, 0, 100])
+        selected = processing.select_current_channel(ct, channel("Shunt Red", [1000]), 200)
+        self.assertIs(selected.channel, ct)
+        self.assertEqual(selected.source, "C.T.")
+        self.assertEqual(selected.reason, "CT_MEETS_THRESHOLD")
 
     def test_missing_flat_and_below_threshold_fall_back(self):
+        shunt = channel("Shunt Red", [1000])
         for values, reason in [(None, "CT_MISSING"), ([0, 0], "CT_FLAT"), ([199, -150], "CT_BELOW_THRESHOLD")]:
+            ct = channel("C.T. Red", values) if values is not None else None
             with self.subTest(reason=reason):
-                selected, _ = self.select(values)
-                self.assertEqual(selected[1], "Shunt")
-                self.assertEqual(selected[3], reason)
+                selected = processing.select_current_channel(ct, shunt, 200)
+                self.assertIs(selected.channel, shunt)
+                self.assertEqual(selected.reason, reason)
 
     def test_no_shunt_does_not_reuse_rejected_ct(self):
-        selected, _ = self.select([1, 2], shunt=False)
-        self.assertIsNone(selected[0])
-        self.assertIn("NO_SHUNT_CHANNEL", selected[3])
+        selected = processing.select_current_channel(channel("C.T. Red", [1, 2]), None, 200)
+        self.assertIsNone(selected.channel)
+        self.assertIn("NO_SHUNT_CHANNEL", selected.reason)
 
     def test_si_units_and_zero_threshold(self):
-        amps = np.array([0.2]) * processor.unit_factor_to_si("kA", "current")
+        amps = np.array([0.2]) * unit_factor_to_si("kA", "current")
         self.assertTrue(analysis.ct_is_usable(amps, 200.0))
         self.assertFalse(analysis.ct_is_usable(np.zeros(10), 0.0))
 
     def test_failed_ct_read_is_reported_and_shunt_is_used(self):
-        def read(channel):
-            if channel == "ct":
-                raise ValueError("invalid samples")
-            return np.ones(10), np.arange(10) / FS, False
-        selected = processor.select_current_channel("ct", "shunt", read, 200)
-        self.assertEqual(selected[1], "Shunt")
-        self.assertIn("CT_READ_ERROR:invalid samples", selected[3])
+        ct = LoadedChannel(ChannelInfo(0, "C.T. Red", "A"), error="invalid samples")
+        shunt = channel("Shunt Red", [1000])
+        selected = processing.select_current_channel(ct, shunt, 200)
+        self.assertIs(selected.channel, shunt)
+        self.assertIn("CT_READ_ERROR:invalid samples", selected.reason)
 
 
 class SettingsTests(unittest.TestCase):
@@ -209,17 +212,16 @@ class SettingsTests(unittest.TestCase):
             (root / "test.dxd").touch()
             settings_path = root / "settings.json"
             save_settings(ProcessingSettings(200, minimum_event_ms=2.0), settings_path)
-            library = Mock()
-            library.DWICreateReader.return_value = 0
-            library.DWIDestroyReader.return_value = 0
+            reader = Mock()
+            reader.load_recording.return_value = Mock()
             def run(*options):
                 argv = ["process_dxd_folder", str(root), "--settings", str(settings_path), *options]
                 with patch.object(sys, "argv", argv), patch.object(sys, "stdout", io.StringIO()), \
-                        patch.object(processor, "load_library", return_value=library), \
-                        patch.object(processor, "configure_library", return_value=library), \
-                        patch.object(processor, "process_file", return_value=[]) as process:
+                        patch.object(processor, "DxdReader") as reader_class, \
+                        patch.object(processor, "analyse_recording", return_value=[]) as process:
+                    reader_class.return_value.__enter__.return_value = reader
                     processor.main()
-                    return process.call_args.args[2]
+                    return process.call_args.args[1]
             self.assertEqual(run("--ct-min-peak-a", "350"), ProcessingSettings(350, 2.0))
             self.assertEqual(run("--minimum-event-ms", "1"), ProcessingSettings(350, 1.0))
             self.assertEqual(load_settings(settings_path), ProcessingSettings(350, 1.0))
@@ -245,59 +247,130 @@ class SettingsTests(unittest.TestCase):
 
 
 class PipelineTests(unittest.TestCase):
-    def test_phases_have_independent_windows_and_pre_event_voltage(self):
-        channels = []
-        data = {}
-        times = 50.0 + np.arange(2400) / FS
-        for i, phase in enumerate(processor.PHASES):
+    def make_recording(self):
+        phases = []
+        times = np.arange(2400) / FS
+        for i, phase in enumerate(PHASES):
             start = 400 + i * 200
             current = np.zeros(2400)
             current[start:start + 400] = 1000
-            for offset, name, unit, values in [(0, f"C.T. {phase}", "A", current),
-                                               (1, f"T.X. {phase}", "V", np.arange(2400, dtype=float))]:
-                ch = processor.DWChannel()
-                ch.index = 2 * i + offset
-                ch.name, ch.unit, ch.array_size = name.encode(), unit.encode(), 1
-                channels.append(ch)
-                data[ch.index] = (values, times.copy(), False)
-        library = Mock()
-        def measurement(reader, output):
-            output._obj.sample_rate = FS
-            return 0
-        library.DWIGetMeasurementInfo.side_effect = measurement
-        with patch.object(processor, "lib", library), patch.object(processor, "get_channels", return_value=channels), \
-                patch.object(processor, "read_channel", side_effect=lambda reader, ch, rate: data[ch.index]):
-            results = processor.analyse_open_file(None, Path("test.dxd"), ProcessingSettings(200))
-            filtered = processor.analyse_open_file(None, Path("test.dxd"), ProcessingSettings(200, minimum_event_ms=25))
+            ct = channel(f"C.T. {phase}", current, index=3*i, times=times)
+            shunt = channel(f"Shunt {phase}", current * 2, index=3*i+1, times=times)
+            voltage = channel(f"T.X. {phase}", np.arange(2400), index=3*i+2, times=times, unit="V")
+            phases.append(PhaseChannels(phase, ct, shunt, voltage))
+        return LoadedRecording(Path("test.dxd"), FS, 50.0, tuple(phases))
+
+    def test_phases_have_independent_windows_and_pre_event_voltage(self):
+        recording = self.make_recording()
+        results = processing.analyse_recording(recording, ProcessingSettings(200))
+        filtered = processing.analyse_recording(recording, ProcessingSettings(200, minimum_event_ms=25))
         for result in filtered:
             self.assertIsNone(result.event)
-            self.assertEqual(result.row["Minimum Event Duration (ms)"], 25)
-            self.assertEqual(result.row["Status"], "EVENT_SHORTER_THAN_MINIMUM")
+            self.assertEqual(result.settings.minimum_event_ms, 25)
+            self.assertEqual(result.statuses, ["EVENT_SHORTER_THAN_MINIMUM"])
         for i, result in enumerate(results):
             start = 400 + i * 200
             self.assertEqual(result.event, (start, start + 400))
-            self.assertAlmostEqual(result.row["Start Time (s)"], start / FS)
-            self.assertAlmostEqual(result.row["RMS Voltage (V)"], np.sqrt(np.mean(np.arange(start, dtype=float) ** 2)))
-            self.assertEqual(result.row["Status"], "OK")
-            self.assertIsNotNone(result.current_a)
-            for name, column in processor.DETECTION_COLUMNS.items():
-                self.assertEqual(result.row[column], getattr(ProcessingSettings(200), name))
+            self.assertAlmostEqual(result.metrics.start_time_s, start / FS)
+            self.assertAlmostEqual(result.voltage_rms_v, np.sqrt(np.mean(np.arange(start, dtype=float) ** 2)))
+            self.assertEqual(result.statuses, [])
+            row = to_csv_row(result)
+            for name, column in DETECTION_COLUMNS.items():
+                self.assertEqual(row[column], getattr(ProcessingSettings(200), name))
+
+    def test_reanalysis_reuses_inputs_and_has_independent_results(self):
+        recording = self.make_recording()
+        before = recording.phases[0].ct.signal.values.copy()
+        with patch("builtins.open", side_effect=AssertionError("Analysis must not open files")), \
+                patch.object(DxdReader, "load_recording", side_effect=AssertionError("Unexpected native read")):
+            first = processing.analyse_recording(recording, ProcessingSettings(200))
+            second = processing.analyse_recording(recording, ProcessingSettings(1500))
+            repeated = processing.analyse_recording(recording, ProcessingSettings(200))
+        self.assertEqual(first[0].current_source, "C.T.")
+        self.assertEqual(second[0].current_source, "Shunt")
+        self.assertIs(first[0].current.signal, recording.phases[0].ct.signal)
+        self.assertIs(second[0].current.signal, recording.phases[0].shunt.signal)
+        self.assertEqual([to_csv_row(r) for r in first], [to_csv_row(r) for r in repeated])
+        first[0].statuses.append("REVIEW")
+        self.assertNotIn("REVIEW", repeated[0].statuses)
+        np.testing.assert_array_equal(recording.phases[0].ct.signal.values, before)
+        with self.assertRaises(ValueError):
+            recording.phases[0].ct.signal.values[0] = 0
+
+
+class ReaderLifecycleTests(unittest.TestCase):
+    def library(self):
+        library = Mock()
+        for name in ("DWICreateReader", "DWIDestroyReader", "DWIOpenDataFile",
+                     "DWICloseDataFile", "DWGetLastStatus"):
+            getattr(library, name).return_value = 0
+        def measurement(handle, output):
+            output._obj.sample_rate = FS
+            return 0
+        library.DWIGetMeasurementInfo.side_effect = measurement
+        return library
+
+    def test_file_and_reader_close_after_loading_failure(self):
+        library = self.library()
+        with self.assertRaisesRegex(ValueError, "broken metadata"):
+            with DxdReader(library) as reader:
+                with patch.object(reader, "_read_open_recording", side_effect=ValueError("broken metadata")):
+                    reader.load_recording(Path("broken.dxd"))
+        library.DWICloseDataFile.assert_called_once()
+        library.DWIDestroyReader.assert_called_once()
+        with self.assertRaisesRegex(RuntimeError, "with block"):
+            reader.load_recording(Path("another.dxd"))
+
+    def test_failed_open_does_not_close_unopened_file(self):
+        library = self.library()
+        library.DWIOpenDataFile.return_value = 2
+        with self.assertRaises(RuntimeError):
+            with DxdReader(library) as reader:
+                reader.load_recording(Path("missing.dxd"))
+        library.DWICloseDataFile.assert_not_called()
+        library.DWIDestroyReader.assert_called_once()
+
+    def test_loading_preserves_offsets_and_channel_failures(self):
+        library = self.library()
+        ct = ChannelInfo(0, "C.T. Red", "A")
+        shunt = ChannelInfo(1, "Shunt Red", "A")
+        voltage = ChannelInfo(2, "T.X. Red", "V")
+        source_values = np.array([1., 2., 3.])
+        def read(info, quantity):
+            if info == ct:
+                raise ValueError("unreadable CT")
+            start = 10.0 if info == shunt else 9.99
+            return Signal(source_values, start + np.arange(3) / FS)
+        with DxdReader(library) as reader:
+            with patch.object(reader, "_channel_list", return_value=[ct, shunt, voltage]), \
+                    patch.object(reader, "_read_signal", side_effect=read) as reads:
+                recording = reader.load_recording(Path("test.dxd"))
+                self.assertEqual(reads.call_count, 3)
+        library.DWICloseDataFile.assert_called_once()
+        library.DWIDestroyReader.assert_called_once()
+        self.assertEqual(recording.time_origin_s, 9.99)
+        red = recording.phases[0]
+        self.assertEqual(red.ct.error, "unreadable CT")
+        self.assertIsNone(red.ct.signal)
+        self.assertAlmostEqual(red.shunt.signal.timestamps[0], 0.01)
+        self.assertEqual(red.voltage.signal.timestamps[0], 0.0)
+        source_values[:] = 99
+        np.testing.assert_array_equal(red.shunt.signal.values, [1, 2, 3])
 
 
 @unittest.skipUnless(os.environ.get("DXD_TEST_DATA_DIR"), "Set DXD_TEST_DATA_DIR for native-reader checks")
 class NativeReaderTests(unittest.TestCase):
     def test_attached_recordings(self):
         root = Path(os.environ["DXD_TEST_DATA_DIR"])
-        processor.lib = processor.configure_library(processor.load_library())
-        reader = processor.READER_HANDLE()
-        processor.check_error(processor.lib, processor.lib.DWICreateReader(ctypes.byref(reader)))
-        try:
-            for name, source in [("8361_Cal3_1.dxd", "Shunt"), ("8361_Test13_1.dxd", "C.T."),
-                                 ("8361_Test26_1.dxd", "Shunt"), ("8361_Test42_1.dxd", "Shunt")]:
-                with self.subTest(file=name):
-                    matches = list(root.glob("*" + name))
-                    self.assertEqual(len(matches), 1)
-                    rows = processor.process_file(reader, matches[0], ProcessingSettings(200))
+        for name, source in [("8361_Cal3_1.dxd", "Shunt"), ("8361_Test13_1.dxd", "C.T."),
+                             ("8361_Test26_1.dxd", "Shunt"), ("8361_Test42_1.dxd", "Shunt")]:
+            with self.subTest(file=name):
+                matches = list(root.glob("*" + name))
+                self.assertEqual(len(matches), 1)
+                # All analyses below occur after load_recording closes the file and reader.
+                recording = load_recording(matches[0])
+                with patch.object(DxdReader, "load_recording", side_effect=AssertionError("Unexpected reload")):
+                    rows = [to_csv_row(r) for r in processing.analyse_recording(recording, ProcessingSettings(200))]
                     self.assertEqual(len(rows), 3)
                     for row in rows:
                         self.assertEqual(row["Current Source"], source)
@@ -309,14 +382,11 @@ class NativeReaderTests(unittest.TestCase):
                     if name == "8361_Test13_1.dxd":
                         blue = next(row for row in rows if row["Phase"] == "Blue")
                         self.assertEqual(blue["Status"], "EVENT_SHORTER_THAN_MINIMUM")
-                        adjusted = processor.process_file(reader, matches[0], ProcessingSettings(200, minimum_event_ms=2))
-                        blue = next(row for row in adjusted if row["Phase"] == "Blue")
-                        self.assertEqual(blue["Status"], "OK")
-                        self.assertEqual(blue["Minimum Event Duration (ms)"], 2)
-                        self.assertGreaterEqual(blue["Duration (s)"], 0.002)
-                        self.assertLess(blue["Duration (s)"], 0.003)
-        finally:
-            processor.check_error(processor.lib, processor.lib.DWIDestroyReader(reader))
+                        adjusted = processing.analyse_recording(recording, ProcessingSettings(200, minimum_event_ms=2))
+                        blue = next(r for r in adjusted if r.phase == "Blue")
+                        self.assertEqual(blue.statuses, [])
+                        self.assertGreaterEqual(blue.metrics.duration_s, 0.002)
+                        self.assertLess(blue.metrics.duration_s, 0.003)
 
 
 if __name__ == "__main__":
