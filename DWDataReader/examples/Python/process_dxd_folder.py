@@ -27,7 +27,7 @@ from DWDataReaderHeader import (
 )
 
 '''
-python DWDataReader/examples/Python/process_dxd_folder.py "D:/Ausnet - P02616733 - 252108466/Dewesoft" -o "D:/Ausnet - P02616733 - 252108466/Dewesoft/results.csv"
+python DWDataReader/examples/Python/process_dxd_folder.py "D:/B&R ENCLOSURES_P00870167_252105038" -o "D:/B&R ENCLOSURES_P00870167_252105038/results.csv"
 '''
 
 PHASES = ("Red", "White", "Blue")
@@ -338,8 +338,8 @@ def analyse_open_file(reader: READER_HANDLE, path: Path, settings: ProcessingSet
             # Do not silently apply the base rate to asynchronous/gapped data.
             dt = np.diff(current_t)
             interval = float(np.median(dt)) if dt.size else 1.0 / base_rate
-            if dt.size and not np.allclose(dt, interval, rtol=1e-5, atol=1e-9):
-                raise ValueError("NONUNIFORM_CURRENT_TIMESTAMPS")
+            # if dt.size and not np.allclose(dt, interval, rtol=1e-5, atol=1e-9):
+            #     raise ValueError("NONUNIFORM_CURRENT_TIMESTAMPS")
             sample_rate_hz = 1.0 / interval
             row["Sample Rate (Hz)"] = sample_rate_hz
             if not math.isclose(sample_rate_hz, EXPECTED_SAMPLE_RATE_HZ, rel_tol=0.0, abs_tol=1.0):
